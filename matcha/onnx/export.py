@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import random
 from pathlib import Path
 
@@ -26,16 +27,20 @@ class MatchaWithVocoder(LightningModule):
         self.vocoder = vocoder
 
     def forward(self, x, x_lengths, scales, spks=None):
-        mel, mel_lengths = self.matcha(x, x_lengths, scales, spks)
+        mel, mel_lengths, *extra = self.matcha(x, x_lengths, scales, spks)
         wavs = self.vocoder(mel).clamp(-1, 1)
         lengths = mel_lengths * 256
-        return wavs.squeeze(1), lengths
+        return (wavs.squeeze(1), lengths, *extra)
 
 
-def get_exportable_module(matcha, vocoder, n_timesteps):
+def get_exportable_module(matcha, vocoder, n_timesteps, with_durations=False, trim_silence=False):
     """
     Return an appropriate `LighteningModule` and output-node names
-    based on whether the vocoder is embedded in  the final graph
+    based on whether the vocoder is embedded in  the final graph.
+
+    with_durations: add a third output, "durations" (batch_size, text_time): per-token
+      durations in mel frames, from which the text/audio alignment can be rebuilt. (STTS)
+    trim_silence: bake STTS trim_silence into the graph (it is not a runtime input). (STTS)
     """
 
     def onnx_forward_func(x, x_lengths, scales, spks=None):
@@ -46,7 +51,9 @@ def get_exportable_module(matcha, vocoder, n_timesteps):
         # Extract scaler parameters from tensors
         temperature = scales[0]
         length_scale = scales[1]
-        output = matcha.synthesise(x, x_lengths, n_timesteps, temperature, spks, length_scale)
+        output = matcha.synthesise(x, x_lengths, n_timesteps, temperature, spks, length_scale, trim_silence=trim_silence)
+        if with_durations:
+            return output["mel"], output["mel_lengths"], output["durations"]
         return output["mel"], output["mel_lengths"]
 
     # Monkey-patch Matcha's forward function
@@ -57,6 +64,8 @@ def get_exportable_module(matcha, vocoder, n_timesteps):
     else:
         model = MatchaWithVocoder(matcha, vocoder)
         output_names = ["wav", "wav_lengths"]
+    if with_durations:
+        output_names.append("durations")
     return model, output_names
 
 
@@ -114,6 +123,16 @@ def main():
         help="Vocoder checkpoint to embed  in the ONNX graph for an `e2e` like experience",
     )
     parser.add_argument("--opset", type=int, default=DEFAULT_OPSET, help="ONNX opset version to use (default 15")
+    parser.add_argument(
+        "--with-durations",
+        action="store_true",
+        help="Add a 'durations' output (per-token durations in mel frames) for text/audio alignment",
+    )
+    parser.add_argument(
+        "--trim-silence",
+        action="store_true",
+        help="Trim leading/trailing silence (STTS patch). Baked into the graph, not a runtime input",
+    )
 
     args = parser.parse_args()
 
@@ -134,7 +153,9 @@ def main():
     is_multi_speaker = matcha.n_spks > 1
 
     dummy_input, input_names = get_inputs(is_multi_speaker)
-    model, output_names = get_exportable_module(matcha, vocoder, args.n_timesteps)
+    model, output_names = get_exportable_module(
+        matcha, vocoder, args.n_timesteps, with_durations=args.with_durations, trim_silence=args.trim_silence
+    )
 
     # Set dynamic shape for inputs/outputs
     dynamic_axes = {
@@ -158,12 +179,24 @@ def main():
             }
         )
 
+    if args.with_durations:
+        dynamic_axes["durations"] = {0: "batch_size", 1: "time"}
+
     if is_multi_speaker:
         dynamic_axes["spks"] = {0: "batch_size"}
 
     # Create the output directory (if not exists)
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
 
+    export_kwargs = {}
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        # torch >= 2.9 defaults to the new torch.export-based exporter (dynamo=True), which can't
+        # handle Matcha's data-dependent output length (mu_y[:, :, :y_max_length], where
+        # y_max_length comes from the predicted durations). Use the TorchScript exporter
+        # this script was written for. (STTS)
+        export_kwargs["dynamo"] = False
+
+    model.eval()
     model.to_onnx(
         args.output,
         dummy_input,
@@ -173,6 +206,7 @@ def main():
         opset_version=args.opset,
         export_params=True,
         do_constant_folding=True,
+        **export_kwargs,
     )
     print(f"[🍵] ONNX model exported to  {args.output}")
 

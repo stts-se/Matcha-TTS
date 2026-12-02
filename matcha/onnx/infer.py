@@ -25,13 +25,14 @@ def write_wavs(model, inputs, output_dir, external_vocoder=None):
     if external_vocoder is None:
         print("The provided model has the vocoder embedded in the graph.\nGenerating waveform directly")
         t0 = perf_counter()
-        wavs, wav_lengths = model.run(None, inputs)
+        # models exported with --with-durations have a third output
+        wavs, wav_lengths = model.run(None, inputs)[:2]
         infer_secs = perf_counter() - t0
         mel_infer_secs = vocoder_infer_secs = None
     else:
         print("[🍵] Generating mel using Matcha")
         mel_t0 = perf_counter()
-        mels, mel_lengths = model.run(None, inputs)
+        mels, mel_lengths = model.run(None, inputs)[:2]
         mel_infer_secs = perf_counter() - mel_t0
         print("Generating waveform from mel using external vocoder")
         vocoder_inputs = {external_vocoder.get_inputs()[0].name: mels}
@@ -65,7 +66,7 @@ def write_wavs(model, inputs, output_dir, external_vocoder=None):
 
 def write_mels(model, inputs, output_dir):
     t0 = perf_counter()
-    mels, mel_lengths = model.run(None, inputs)
+    mels, mel_lengths = model.run(None, inputs)[:2]
     infer_secs = perf_counter() - t0
 
     output_dir = Path(output_dir)

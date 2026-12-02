@@ -104,6 +104,10 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 # Denormalized mel spectrogram
                 "mel_lengths": torch.Tensor, shape: (batch_size,),
                 # Lengths of mel spectrograms
+                "durations": torch.Tensor, shape: (batch_size, max_text_length),
+                # Per-token durations in mel frames (may be fractional when length_scale != 1).
+                # `attn` can be rebuilt from these: token i covers frames
+                # ceil(cumsum[i-1]) <= frame < min(ceil(cumsum[i]), mel_length). Added by STTS.
                 "rtf": float,
                 # Real-time factor
             }
@@ -151,6 +155,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             "attn": attn[:, :, :y_max_length],
             "mel": denormalize(decoder_outputs, self.mel_mean, self.mel_std),
             "mel_lengths": y_lengths,
+            "durations": w_ceil.squeeze(1),
             "rtf": rtf,
         }
 
